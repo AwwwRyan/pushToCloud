@@ -5,3 +5,4 @@ selection.json
 failed.txt
 *.tmp
 __pycache__/
+last.json

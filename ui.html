@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Backup</title>
+<style>
+:root {
+  --bg: #f4f5f7; --panel: #fff; --line: #e5e7eb; --line-soft: #f0f1f3;
+  --text: #1c2026; --muted: #687080; --faint: #a3a9b3;
+  --accent: #1f6feb; --accent-hover: #1a5fd0; --hover: #f3f6fa; --picked: #f2f7ff; --bad: #b42318;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column;
+  font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: var(--text); background: var(--bg); user-select: none;
+}
+button { font: inherit; color: inherit; }
+
+header { display: flex; align-items: center; gap: 24px; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.title h1 { margin: 0; font-size: 17px; font-weight: 600; }
+.title p { margin: 0; color: var(--muted); font-size: 12.5px; }
+.tabs { display: flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--bg); }
+.tabs button { border: 0; background: none; padding: 6px 16px; border-radius: 6px; color: var(--muted); cursor: pointer; }
+.tabs button[aria-pressed="true"] { background: var(--panel); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(16, 24, 40, .1); }
+.spacer { flex: 1; }
+.primary { border: 0; border-radius: 8px; padding: 9px 22px; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+.primary:hover { background: var(--accent-hover); }
+.primary:disabled { background: #93b4ea; cursor: default; }
+.progress { height: 3px; }
+.progress div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+
+nav { display: flex; align-items: center; gap: 12px; padding: 12px 24px 10px; }
+.crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; flex: 1; min-width: 0; }
+.crumbs button { border: 0; background: none; padding: 4px 8px; border-radius: 6px; color: var(--muted); cursor: pointer; }
+.crumbs button:hover { background: #e9ecf1; color: var(--text); }
+.crumbs button:last-of-type { color: var(--text); font-weight: 600; }
+.crumbs svg { color: var(--faint); flex: none; }
+.ghost { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 5px 12px; cursor: pointer; }
+.ghost:hover { background: var(--hover); }
+
+main { flex: 1; margin: 0 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: auto; }
+.row { display: grid; grid-template-columns: 48px minmax(0, 1fr) 180px 96px 52px; align-items: center; height: 42px; padding-right: 18px; border-bottom: 1px solid var(--line-soft); cursor: pointer; }
+.row:hover { background: var(--hover); }
+.row.picked { background: var(--picked); }
+.row.picked:hover { background: #e8f0fd; }
+.row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.row.head { position: sticky; top: 0; z-index: 1; height: 34px; background: var(--panel); color: var(--muted); font-size: 12px; cursor: default; }
+.row input { justify-self: center; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.row input:disabled { cursor: default; }
+.name { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name svg { flex: none; }
+.meta { color: var(--muted); font-size: 13px; }
+.size { text-align: right; }
+.cloud { justify-self: end; display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 6px; background: none; color: var(--accent); cursor: pointer; }
+.cloud:hover { background: #dde8fb; }
+.row:not(:hover):not(:focus-within) .cloud { color: #7aa5ee; }
+
+.empty { padding: 72px 24px; text-align: center; color: var(--muted); }
+.empty h2 { margin: 0 0 6px; font-size: 16px; font-weight: 600; color: var(--text); }
+.empty p { margin: 0 0 18px; }
+
+footer { display: flex; align-items: center; gap: 16px; padding: 10px 24px 14px; color: var(--muted); font-size: 13px; }
+footer .bad { color: var(--bad); }
+footer a { color: var(--accent); text-decoration: underline; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title"><h1>Backup</h1><p id="last">Not backed up yet</p></div>
+  <div class="tabs" role="group" aria-label="View">
+    <button data-mode="backup" aria-pressed="true">My backup</button>
+    <button data-mode="pc" aria-pressed="false">This PC</button>
+  </div>
+  <div class="spacer"></div>
+  <button class="primary" id="go">Back up now</button>
+</header>
+<div class="progress"><div id="bar"></div></div>
+<nav>
+  <div class="crumbs" id="crumbs"></div>
+  <button class="ghost" id="explorer" hidden>Open in Explorer</button>
+  <button class="ghost" id="drive" hidden>Open in Google Drive</button>
+</nav>
+<main id="list"></main>
+<footer><span id="status"></span><span class="spacer"></span><span id="count"></span></footer>
+
+<script>
+const ICON = {
+  folder: '<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path fill="#E8A93A" d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2h8.4A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/><path fill="#F4C25B" d="M3 9.5h18v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>',
+  file: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#8a919c" stroke-width="1.5" aria-hidden="true"><path d="M6.5 3h7.5l4 4v13.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5v-17a.5.5 0 0 1 .5-.5z"/><path d="M13.5 3v4.5H18"/></svg>',
+  drive: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#5b6470" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7.5" width="18" height="9" rx="2"/><circle cx="16.5" cy="12" r="1" fill="#5b6470" stroke="none"/></svg>',
+  cloud: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 18.5h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.6 9.6 4.5 4.5 0 0 0 7 18.5z"/><path d="M12 15.5v-5m-2.2 2.2L12 10.5l2.2 2.2"/></svg>',
+  chev: '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+};
+let api, mode = 'backup', path = '', running = false;
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;  // textContent: file names are never parsed as HTML
+  return e;
+};
+const fmtDate = s => new Date(s * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const fmtSize = b => {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return (i ? b.toFixed(1) : b) + ' ' + u[i];
+};
+
+function crumbsFor(p) {
+  const out = [{ name: mode === 'backup' ? 'My backup' : 'This PC', path: '' }];
+  let acc = '';
+  p.split('\\').filter(Boolean).forEach((part, i) => {
+    acc = i === 0 ? part + '\\' : acc.replace(/\\$/, '') + '\\' + part;  // D:\  then  D:\Photos
+    out.push({ name: part, path: acc });
+  });
+  return out;
+}
+
+function go(p) { path = p; load(); }
+
+function goUp() {
+  const c = crumbsFor(path);
+  if (c.length > 1) go(c[c.length - 2].path);
+}
+
+function empty(title, text, action) {
+  const d = el('div', 'empty');
+  d.append(el('h2', null, title), el('p', null, text));
+  if (action) {
+    const b = el('button', 'ghost', action[0]); b.onclick = action[1]; d.append(b);
+  }
+  return d;
+}
+
+function row(it) {
+  const picked = it.state === 'on' || it.state === 'inherited';
+  const r = el('div', 'row' + (picked ? ' picked' : ''));
+  r.tabIndex = 0;
+
+  const cb = el('input');
+  cb.type = 'checkbox';
+  cb.checked = picked;
+  cb.indeterminate = it.state === 'partial';
+  cb.disabled = it.state === 'inherited';
+  cb.title = it.state === 'inherited' ? 'Included because a folder above it is selected' : 'Include in backup';
+  cb.setAttribute('aria-label', 'Include ' + it.name + ' in backup');
+  cb.onclick = async e => { e.stopPropagation(); await api.toggle(it.path); load(); };
+
+  const name = el('div', 'name');
+  name.insertAdjacentHTML('beforeend', it.drive ? ICON.drive : it.dir ? ICON.folder : ICON.file);
+  name.append(el('span', null, it.drive ? `${it.name} drive` : it.name));
+
+  r.append(cb, name,
+    el('span', 'meta', it.mtime ? fmtDate(it.mtime) : ''),
+    el('span', 'meta size', it.dir ? '' : fmtSize(it.size)));
+  if (it.url) {
+    const b = el('button', 'cloud');
+    b.innerHTML = ICON.cloud;
+    b.title = 'Open the backed-up copy in Google Drive';
+    b.setAttribute('aria-label', 'Open ' + it.name + ' in Google Drive');
+    b.onclick = e => { e.stopPropagation(); api.open_url(it.url); };
+    r.append(b);
+  }
+  const open = () => it.dir ? go(it.path) : api.open_path(it.path);
+  r.onclick = open;
+  r.onkeydown = e => { if (e.key === 'Enter') open(); };
+  return r;
+}
+
+async function load() {
+  const r = await api.list_dir(path, mode);
+  $('count').textContent = r.count ? `${r.count} item${r.count > 1 ? 's' : ''} picked for backup` : '';
+
+  const c = $('crumbs'); c.replaceChildren();
+  crumbsFor(path).forEach((b, i) => {
+    if (i) c.insertAdjacentHTML('beforeend', ICON.chev);
+    const btn = el('button', null, b.name); btn.onclick = () => go(b.path); c.append(btn);
+  });
+  $('explorer').hidden = !path;
+  $('drive').hidden = !r.url;
+  $('drive').onclick = () => api.open_url(r.url);
+
+  const list = $('list'); list.replaceChildren(); list.scrollTop = 0;
+  if (r.error) return list.append(empty("Can't open this folder", r.error));
+  if (!r.items.length) {
+    return list.append(mode === 'backup' && !path
+      ? empty('Nothing picked yet', 'Open This PC and tick the drives, folders or files you want backed up.',
+              ['Go to This PC', () => setMode('pc')])
+      : empty('This folder is empty', ''));
+  }
+  const head = el('div', 'row head');
+  head.append(el('span'), el('span', null, 'Name'), el('span', null, 'Modified'), el('span', 'size', 'Size'));
+  list.append(head, ...r.items.map(row));
+}
+
+function setMode(m) {
+  mode = m;
+  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === m));
+  go('');
+}
+
+async function poll() {
+  const s = await api.status();
+  if (running && !s.running) load();  // a backup just finished: show the new Drive links
+  running = s.running;
+  const btn = $('go');
+  btn.disabled = running;
+  btn.textContent = running ? 'Backing up…' : 'Back up now';
+  $('bar').style.width = running && s.total ? (100 * s.done / s.total) + '%' : '0';
+  $('last').textContent = s.last && s.last.when ? 'Last backup ' + fmtDate(s.last.when) : 'Not backed up yet';
+
+  const st = $('status'); st.replaceChildren(); st.className = '';
+  if (running) {
+    st.textContent = s.total ? `Backing up ${s.done} of ${s.total} · ${s.current}` : s.msg;
+  } else if (s.error) {
+    st.className = 'bad'; st.textContent = s.error;
+  } else if (s.last && s.last.when) {
+    st.textContent = `${s.last.uploaded} uploaded, ${s.last.unchanged} already up to date · `;
+    const a = el('a', null, 'View in Google Drive');
+    a.onclick = async () => { const u = await api.root_url(); if (u) api.open_url(u); };
+    st.append(a);
+    if (s.last.failed) {
+      const a = el('a', null, `${s.last.failed} couldn't be read`);
+      a.onclick = () => api.open_failed();
+      st.append(' · ', a);
+    }
+  }
+}
+
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+$('go').onclick = async () => { await api.backup(); poll(); };
+$('explorer').onclick = () => api.open_path(path);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowLeft')) { e.preventDefault(); goUp(); }
+});
+window.addEventListener('pywebviewready', () => {
+  api = window.pywebview.api;
+  load(); poll(); setInterval(poll, 500);
+});
+</script>
+</body>
+</html>

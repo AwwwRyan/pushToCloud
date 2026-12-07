@@ -1,18 +1,20 @@
-"""Push to Cloud: pick files/folders once, back them up to Google Drive with one click."""
+"""Backup: pick files/folders once, back them up to Google Drive with one click."""
 import json
 import os
 import threading
-import tkinter as tk
+import time
+import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox
 
 HERE = Path(__file__).resolve().parent
 SELECTION = HERE / "selection.json"  # the remembered list of files/folders
 INDEX = HERE / "index.json"  # local path -> [mtime, size, drive id]; lets us skip unchanged files
+LAST = HERE / "last.json"  # summary of the last backup, shown in the window
+FAILED = HERE / "failed.txt"
 TOKEN = HERE / "token.json"  # saved Google login (refresh token), so login happens once
 CREDS = HERE / "credentials.json"  # OAuth client from Google Cloud Console
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]  # app only sees files it created
-ROOT_NAME = "PushToCloud Backup"
+ROOT_NAME = "Backup"
 
 
 def load(p, default):
@@ -23,6 +25,37 @@ def save(p, data):
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=1), "utf-8")
     os.replace(tmp, p)  # atomic, so a crash never leaves a half-written file
+
+
+# ---------------- Selection logic ----------------
+
+def norm(p):
+    return os.path.normcase(os.path.normpath(p))
+
+
+def inside(child, parent):
+    """Both normed. True if child is strictly below parent (D:\\Photos is not inside D:\\Photo)."""
+    return child.startswith(parent.rstrip("\\") + "\\")
+
+
+def state(path, sel):
+    """on: picked itself; inherited: a parent is picked; partial: something inside is picked; off."""
+    n = norm(path)
+    if n in sel:
+        return "on"
+    if any(inside(n, s) for s in sel):
+        return "inherited"
+    if any(inside(s, n) for s in sel):
+        return "partial"
+    return "off"
+
+
+def toggled(selection, path):
+    n = norm(path)
+    if any(norm(s) == n for s in selection):
+        return [s for s in selection if norm(s) != n]
+    # picking a folder makes picks inside it redundant
+    return sorted([s for s in selection if not inside(norm(s), n)] + [os.path.normpath(path)])
 
 
 def iter_files(selection):
@@ -46,9 +79,20 @@ def needs_upload(path, index):
 
 
 def drive_folders(path):
-    """C:\\Users\\Dad\\a.txt -> [ROOT_NAME, 'C', 'Users', 'Dad'] (mirrors the disk on Drive)."""
+    """D:\\Photos\\a.jpg -> ['Backup', 'D', 'Photos'] (mirrors the disk on Drive)."""
     p = Path(path)
     return [ROOT_NAME, p.drive.rstrip(":").strip("\\") or "root", *p.parent.parts[1:]]
+
+
+def drive_url(path, index):
+    """Link to the uploaded copy of a local file/folder ('' = root Backup folder), or None if not uploaded."""
+    if not path:
+        fid = index.get("dir:/" + ROOT_NAME)
+        return fid and "https://drive.google.com/drive/folders/" + fid
+    if path in index:
+        return "https://drive.google.com/file/d/" + index[path][2] + "/view"
+    fid = index.get("dir:/" + "/".join(drive_folders(Path(path, "_"))))  # the folder as a parent of a child
+    return fid and "https://drive.google.com/drive/folders/" + fid
 
 
 # ---------------- Google Drive ----------------
@@ -89,19 +133,18 @@ def folder_id(svc, names, index):
     return parent
 
 
-def root_alive(svc, index):
-    """If the backup folder was deleted/trashed on Drive, forget everything so it is re-uploaded."""
+def check_root(svc, index):
+    """If the Backup folder is unknown, deleted or trashed on Drive, forget everything so it is re-uploaded."""
     from googleapiclient.errors import HttpError
 
     rid = index.get("dir:/" + ROOT_NAME)
-    if not rid:
-        return
-    try:
-        if not svc.files().get(fileId=rid, fields="trashed").execute()["trashed"]:
-            return
-    except HttpError as e:
-        if e.resp.status != 404:
-            raise
+    if rid:
+        try:
+            if not svc.files().get(fileId=rid, fields="trashed").execute()["trashed"]:
+                return
+        except HttpError as e:
+            if e.resp.status != 404:
+                raise
     index.clear()
 
 
@@ -130,12 +173,13 @@ def upload(svc, path, index):
 def push(selection, report):
     svc = drive_service()
     index = load(INDEX, {})
-    root_alive(svc, index)
+    check_root(svc, index)
+    files = list(iter_files(selection))
     done = skipped = 0
     failed = []
     try:
-        for i, path in enumerate(iter_files(selection), 1):
-            report(f"Checked {i} files, uploaded {done}... {path}")
+        for i, path in enumerate(files, 1):
+            report(i, len(files), path)
             try:
                 if not needs_upload(path, index):
                     skipped += 1
@@ -151,76 +195,108 @@ def push(selection, report):
     return done, skipped, failed
 
 
-# ---------------- Window ----------------
+# ---------------- Window (ui.html talks to this) ----------------
 
-class App(tk.Tk):
+class Api:
     def __init__(self):
-        super().__init__()
-        self.title("Push to Cloud")
-        self.geometry("760x480")
-        self.option_add("*Font", "{Segoe UI} 11")
-        self.sel = load(SELECTION, [])
-        self.msg = "Ready."
+        self._sel = load(SELECTION, [])
+        last = load(LAST, None)
+        self._st = {"running": False, "done": 0, "total": 0, "current": "", "msg": "",
+                    "error": "Last backup failed: " + last["error"] if last and last.get("error") else "",
+                    "last": last}
 
-        self.lb = tk.Listbox(self, selectmode=tk.EXTENDED)
-        self.lb.pack(fill="both", expand=True, padx=8, pady=8)
-        bar = tk.Frame(self)
-        bar.pack(fill="x", padx=8)
-        for text, cmd in [("Add folder", self.add_folder), ("Add files", self.add_files),
-                          ("Remove selected", self.remove)]:
-            tk.Button(bar, text=text, command=cmd).pack(side="left", padx=2)
-        self.btn = tk.Button(bar, text="Push to Cloud", command=self.push, bg="#1a73e8", fg="white")
-        self.btn.pack(side="right")
-        self.status = tk.Label(self, anchor="w")
-        self.status.pack(fill="x", padx=8, pady=6)
-        self.refresh()
-        self.poll()
+    def list_dir(self, path, mode):
+        sel = {norm(s) for s in self._sel}
+        if not path:
+            items = [{"name": d.rstrip("\\"), "path": d, "dir": True, "drive": True} for d in os.listdrives()]
+        else:
+            try:
+                entries = list(os.scandir(path))
+            except OSError as e:
+                return {"error": e.strerror or str(e), "items": [], "count": len(sel)}
+            items = []
+            for e in entries:
+                try:
+                    is_dir, st = e.is_dir(), e.stat()
+                except OSError:
+                    continue
+                items.append({"name": e.name, "path": e.path, "dir": is_dir,
+                              "size": None if is_dir else st.st_size, "mtime": st.st_mtime})
+        index = load(INDEX, {})
+        for it in items:
+            it["state"] = state(it["path"], sel)
+            it["url"] = drive_url(it["path"], index)
+        if mode == "backup" and not (path and state(path, sel) in ("on", "inherited")):
+            items = [it for it in items if it["state"] != "off"]  # only show the way to picked items
+        items.sort(key=lambda it: (not it["dir"], it["name"].lower()))
+        return {"items": items, "count": len(sel), "url": drive_url(path, index)}
 
-    def refresh(self):
-        self.sel = sorted(set(self.sel))
-        save(SELECTION, self.sel)
-        self.lb.delete(0, "end")
-        for s in self.sel:
-            self.lb.insert("end", s)
+    def open_url(self, url):
+        if url.startswith("https://drive.google.com/"):  # only ever open Drive links
+            webbrowser.open(url)
 
-    def add_folder(self):
-        d = filedialog.askdirectory(title="Choose a folder to back up")
-        if d:
-            self.sel.append(str(Path(d)))
-            self.refresh()
+    def root_url(self):
+        return drive_url("", load(INDEX, {}))
 
-    def add_files(self):
-        self.sel += [str(Path(f)) for f in filedialog.askopenfilenames(title="Choose files to back up")]
-        self.refresh()
+    def toggle(self, path):
+        self._sel = toggled(self._sel, path)
+        save(SELECTION, self._sel)
 
-    def remove(self):
-        drop = {self.lb.get(i) for i in self.lb.curselection()}
-        self.sel = [s for s in self.sel if s not in drop]
-        self.refresh()
+    def open_path(self, path):
+        os.startfile(path)
 
-    def poll(self):  # tkinter is not thread-safe: the worker sets self.msg, the UI thread shows it
-        self.status.config(text=self.msg[:140])
-        self.after(200, self.poll)
+    def open_failed(self):
+        if FAILED.exists():
+            os.startfile(FAILED)
 
-    def push(self):
-        if not self.sel:
-            messagebox.showinfo("Push to Cloud", "Add some files or folders first.")
+    def status(self):
+        return self._st
+
+    def backup(self):
+        if self._st["running"]:
             return
-        self.btn.config(state="disabled")
-        threading.Thread(target=self.work, daemon=True).start()
+        if not self._sel:
+            self._st["error"] = "Pick at least one folder or file first (This PC tab)."
+            return
+        self._st.update(running=True, error="", done=0, total=0, current="",
+                        msg="Connecting to Google Drive…" if TOKEN.exists()
+                        else "Sign in to Google in the browser window that just opened…")
+        threading.Thread(target=self._work, args=(list(self._sel),), daemon=True).start()
 
-    def work(self):
+    def _work(self, sel):
+        st = self._st
         try:
-            done, skipped, failed = push(self.sel, lambda m: setattr(self, "msg", m))
-            self.msg = f"Done. Uploaded {done}, unchanged {skipped}, failed {len(failed)}."
-            if failed:
-                (HERE / "failed.txt").write_text("\n".join(failed), "utf-8")
-                self.msg += " See failed.txt."
+            st["last"] = run(sel, lambda i, n, p: st.update(done=i, total=n, current=p.name))
         except Exception as e:
-            self.msg = f"Backup stopped: {e}"
+            st["error"] = str(e)
         finally:
-            self.after(0, lambda: self.btn.config(state="normal"))
+            st["running"] = False
+
+
+def run(sel, report=lambda *a: None):
+    """One backup; the result (or error) goes to last.json so the window shows it, even after a scheduled run."""
+    try:
+        up, skip, failed = push(sel, report)
+    except Exception as e:
+        save(LAST, {**load(LAST, {}), "error": str(e), "error_when": time.time()})
+        raise
+    FAILED.write_text("\n".join(failed), "utf-8") if failed else FAILED.unlink(missing_ok=True)
+    last = {"when": time.time(), "uploaded": up, "unchanged": skip, "failed": len(failed)}
+    save(LAST, last)
+    return last
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    import sys
+
+    if "--auto" in sys.argv:  # scheduled run: no window
+        if not TOKEN.exists():
+            sys.exit("Open the app and back up once by hand first, to sign in to Google.")  # never pop a login unattended
+        run(load(SELECTION, []))
+        sys.exit()
+
+    import webview
+
+    webview.create_window("Backup", str(HERE / "ui.html"), js_api=Api(), width=1060, height=720,
+                          min_size=(760, 480), background_color="#F4F5F7")
+    webview.start()
